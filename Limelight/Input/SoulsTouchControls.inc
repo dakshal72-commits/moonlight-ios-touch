@@ -82,7 +82,6 @@ typedef NS_ENUM(NSInteger, SoulsTrigger) {
 // Tunables. Points are iOS points (about 1/163 inch on iPhone).
 static const CGFloat SOULS_STICK_RADIUS = 58;          // full deflection distance
 static const CGFloat SOULS_SPRINT_DISTANCE = 82;       // past this, sprint (hold B)
-static const CGFloat SOULS_STICK_TRAIL = 96;           // stick base follows the thumb past this
 static const CGFloat SOULS_STICK_DEADZONE = 0.12;
 static const NSTimeInterval SOULS_SPRINT_MIN_HOLD = 0.45; // releasing B sooner than this would roll
 // Camera has two styles, switched in-stream and saved:
@@ -645,15 +644,7 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     CGFloat dx = p.x - _stickOrigin.x, dy = p.y - _stickOrigin.y;
     CGFloat dist = sqrt(dx * dx + dy * dy);
 
-    // Let the base trail the thumb so you never have to come back to center
-    if (dist > SOULS_STICK_TRAIL) {
-        CGFloat excess = dist - SOULS_STICK_TRAIL;
-        _stickOrigin.x += dx / dist * excess;
-        _stickOrigin.y += dy / dist * excess;
-        dx = p.x - _stickOrigin.x;
-        dy = p.y - _stickOrigin.y;
-        dist = SOULS_STICK_TRAIL;
-    }
+    // The base stays where the thumb first landed until it's lifted
 
     CGFloat x = dx / SOULS_STICK_RADIUS, y = dy / SOULS_STICK_RADIUS;
     CGFloat mag = sqrt(x * x + y * y);
