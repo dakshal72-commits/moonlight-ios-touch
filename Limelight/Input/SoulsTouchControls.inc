@@ -35,7 +35,8 @@ typedef NS_ENUM(NSInteger, SoulsTrigger) {
 @property (nonatomic) BOOL aimDrag;        // dragging while held also moves the camera
 @property (nonatomic) BOOL counterFlick;   // flicking up while held pulses RT (guard counter)
 @property (nonatomic) BOOL modeToggle;
-@property (nonatomic) BOOL dodgeTap;       // quick B press on touch down (rolls right away)
+@property (nonatomic) BOOL dodgeTap;
+@property (nonatomic) int camStep;         // -1 / +1: change camera sensitivity       // quick B press on touch down (rolls right away)
 @end
 
 @implementation SoulsAction
@@ -83,9 +84,18 @@ static const CGFloat SOULS_SPRINT_DISTANCE = 82;       // past this, sprint (hol
 static const CGFloat SOULS_STICK_TRAIL = 96;           // stick base follows the thumb past this
 static const CGFloat SOULS_STICK_DEADZONE = 0.12;
 static const NSTimeInterval SOULS_SPRINT_MIN_HOLD = 0.45; // releasing B sooner than this would roll
-static const CGFloat SOULS_CAMERA_FULL_SPEED = 400;    // drag speed (pt/s) for full camera deflection
+// Camera: every point dragged adds this many seconds of full right-stick deflection
+// (times the sensitivity), which is then played out over the next frames. So the
+// length of a swipe decides how far the camera turns, not just how fast it was.
+static const CGFloat SOULS_CAMERA_SECONDS_PER_POINT = 1.0 / 220.0;
+static const CGFloat SOULS_CAMERA_RESPONSE = 0.05;     // smaller = turns harder, sooner
+static const CGFloat SOULS_CAMERA_MAX_PENDING = 0.6;   // most turning that can queue up (seconds)
 static const CGFloat SOULS_CAMERA_MIN_OUTPUT = 0.20;   // gets past the game's own stick dead zone
-static const CGFloat SOULS_CAMERA_SMOOTHING = 0.35;    // 0 = raw, closer to 1 = smoother
+static const CGFloat SOULS_SENS_DEFAULT = 1.0;
+static const CGFloat SOULS_SENS_MIN = 0.25;
+static const CGFloat SOULS_SENS_MAX = 4.0;
+static const CGFloat SOULS_SENS_STEP = 0.25;
+static NSString* const SOULS_SENS_KEY = @"SoulsCameraSensitivity";
 static const NSTimeInterval SOULS_TAP_TIME = 0.22;
 static const CGFloat SOULS_TAP_SLOP = 12;
 static const CGFloat SOULS_AIM_SLOP = 10;              // drag this far on a Cast button before aiming
@@ -119,7 +129,11 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     CGPoint _camStart;
     NSTimeInterval _camStartTime;
     CGFloat _camAccX, _camAccY;     // movement since the last frame
-    CGFloat _camOutX, _camOutY;     // smoothed stick output, -1..1
+    CGFloat _camOutX, _camOutY;     // current stick output, -1..1
+    CGFloat _camPendingX, _camPendingY; // turning still to play out (seconds of full deflection)
+    CGFloat _camSens;
+    CATextLayer* _toast;
+    NSInteger _toastGeneration;
     BOOL _camMovedTooFar;
     CADisplayLink* _displayLink;
 
@@ -184,6 +198,12 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     a = [SoulsAction title:@"2H-L" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = LB_FLAG;
     [self addKey:@"2hl" melee:a spell:nil primary:NO];
 
+    // Camera sensitivity (top right)
+    a = [SoulsAction title:@"Cam\u2212" flags:0 trigger:SoulsTriggerNone]; a.camStep = -1;
+    [self addKey:@"camdown" melee:a spell:nil primary:NO];
+    a = [SoulsAction title:@"Cam+" flags:0 trigger:SoulsTriggerNone]; a.camStep = 1;
+    [self addKey:@"camup" melee:a spell:nil primary:NO];
+
     // D-pad (top left)
     [self addKey:@"up" melee:[SoulsAction title:@"▲" flags:UP_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
     [self addKey:@"down" melee:[SoulsAction title:@"▼" flags:DOWN_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
@@ -206,6 +226,18 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     _stickBase.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06].CGColor;
     _stickKnob = [CALayer layer];
     _stickKnob.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+
+    NSNumber* saved = [[NSUserDefaults standardUserDefaults] objectForKey:SOULS_SENS_KEY];
+    _camSens = saved != nil ? saved.doubleValue : SOULS_SENS_DEFAULT;
+
+    _toast = [CATextLayer layer];
+    _toast.alignmentMode = kCAAlignmentCenter;
+    _toast.foregroundColor = [UIColor whiteColor].CGColor;
+    _toast.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55].CGColor;
+    _toast.cornerRadius = 10;
+    _toast.contentsScale = [UIScreen mainScreen].scale;
+    _toast.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:16];
+    _toast.fontSize = 16;
 
     return self;
 }
@@ -330,6 +362,11 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
         [self place:row[i] at:CGPointMake(x, rowY) radius:small];
     }
 
+    // Camera sensitivity, top right corner
+    [self place:@"camup" at:CGPointMake(right - 22 * s, top + 22 * s) radius:20 * s];
+    [self place:@"camdown" at:CGPointMake(right - 70 * s, top + 22 * s) radius:20 * s];
+    _toast.frame = CGRectMake(CGRectGetMidX(bounds) - 90, CGRectGetMidY(bounds) - 50, 180, 30);
+
     // D-pad, top left
     CGPoint d = CGPointMake(left + 62 * s, top + 64 * s);
     CGFloat dr = 19 * s, dd = 36 * s;
@@ -376,6 +413,7 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     }
     [_stickBase removeFromSuperlayer];
     [_stickKnob removeFromSuperlayer];
+    [_toast removeFromSuperlayer];
 }
 
 #pragma mark Zones
@@ -416,7 +454,7 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     unsigned char lt = 0, rt = _pulseRT;
     for (SoulsButton* b in _buttons) {
         SoulsAction* a = b.active;
-        if (b.touch == nil || a == nil || a.comboFlags != 0 || a.modeToggle || a.dodgeTap) {
+        if (b.touch == nil || a == nil || a.comboFlags != 0 || a.modeToggle || a.dodgeTap || a.camStep != 0) {
             continue;
         }
         flags |= a.flags;
@@ -472,6 +510,31 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     NSTimeInterval total = SOULS_COMBO_GAP + SOULS_COMBO_HOLD;
     [self pulseFlags:a.flags rt:NO after:0 hold:total];
     [self pulseFlags:a.comboFlags rt:NO after:SOULS_COMBO_GAP hold:SOULS_COMBO_HOLD - 0.02];
+}
+
+- (void) changeSensitivity:(int)step {
+    _camSens = MIN(SOULS_SENS_MAX, MAX(SOULS_SENS_MIN, _camSens + step * SOULS_SENS_STEP));
+    [[NSUserDefaults standardUserDefaults] setDouble:_camSens forKey:SOULS_SENS_KEY];
+    [self haptic];
+
+    UIView* view = _view;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _toast.string = [NSString stringWithFormat:@"Camera %.2fx", _camSens];
+    _toast.opacity = 1;
+    if (_toast.superlayer == nil && view != nil) {
+        [view.layer addSublayer:_toast];
+    }
+    [CATransaction commit];
+
+    NSInteger generation = ++_toastGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf != nil && strongSelf->_toastGeneration == generation) {
+            [strongSelf->_toast removeFromSuperlayer];
+        }
+    });
 }
 
 // Roll as soon as the button is touched. If sprinting (B already held),
@@ -631,26 +694,38 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
         dt = 1.0 / 60.0;
     }
 
-    CGFloat vx = _camAccX / dt, vy = _camAccY / dt;
+    // Queue up turning for what was dragged since the last frame
+    CGFloat k = SOULS_CAMERA_SECONDS_PER_POINT * _camSens;
+    _camPendingX += _camAccX * k;
+    _camPendingY += _camAccY * k;
     _camAccX = 0;
     _camAccY = 0;
+    _camPendingX = MAX(-SOULS_CAMERA_MAX_PENDING, MIN(SOULS_CAMERA_MAX_PENDING, _camPendingX));
+    _camPendingY = MAX(-SOULS_CAMERA_MAX_PENDING, MIN(SOULS_CAMERA_MAX_PENDING, _camPendingY));
 
-    CGFloat tx = vx / SOULS_CAMERA_FULL_SPEED, ty = vy / SOULS_CAMERA_FULL_SPEED;
-    CGFloat mag = sqrt(tx * tx + ty * ty);
-    if (mag > 0.01) {
-        // Lift small movements over the game's dead zone, keep direction
-        CGFloat outMag = MIN(1.0, SOULS_CAMERA_MIN_OUTPUT + (1.0 - SOULS_CAMERA_MIN_OUTPUT) * mag);
-        tx = tx / mag * outMag;
-        ty = ty / mag * outMag;
-    } else {
-        tx = 0;
-        ty = 0;
+    // Play it out: full deflection while there's a lot queued, easing off near the end
+    CGFloat ox = MAX(-1.0, MIN(1.0, _camPendingX / SOULS_CAMERA_RESPONSE));
+    CGFloat oy = MAX(-1.0, MIN(1.0, _camPendingY / SOULS_CAMERA_RESPONSE));
+    CGFloat mag = sqrt(ox * ox + oy * oy);
+    if (mag > 1) {
+        ox /= mag;
+        oy /= mag;
+        mag = 1;
     }
 
-    _camOutX = _camOutX * SOULS_CAMERA_SMOOTHING + tx * (1 - SOULS_CAMERA_SMOOTHING);
-    _camOutY = _camOutY * SOULS_CAMERA_SMOOTHING + ty * (1 - SOULS_CAMERA_SMOOTHING);
-    if (fabs(_camOutX) < 0.02) _camOutX = 0;
-    if (fabs(_camOutY) < 0.02) _camOutY = 0;
+    if (mag > 0.02) {
+        _camPendingX -= ox * dt;
+        _camPendingY -= oy * dt;
+        // Lift small outputs over the game's dead zone, keep direction
+        CGFloat lifted = MIN(1.0, SOULS_CAMERA_MIN_OUTPUT + (1.0 - SOULS_CAMERA_MIN_OUTPUT) * mag);
+        _camOutX = ox / mag * lifted;
+        _camOutY = oy / mag * lifted;
+    } else {
+        _camPendingX = 0;
+        _camPendingY = 0;
+        _camOutX = 0;
+        _camOutY = 0;
+    }
 
     // Dragging up looks up
     [_cs updateRightStick:_controller x:(short)(0x7FFE * _camOutX) y:(short)(0x7FFE * -_camOutY)];
@@ -692,6 +767,13 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
                 [self toggleMode];
                 b.touch = touch;
                 b.active = a;
+                continue;
+            }
+            if (a.camStep != 0) {
+                [self changeSensitivity:a.camStep];
+                b.touch = touch;
+                b.active = a;
+                [self restyle:b];
                 continue;
             }
             b.touch = touch;
@@ -854,6 +936,7 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     _pulseFlags = 0;
     _pulseRT = 0;
     _camOutX = _camOutY = 0;
+    _camPendingX = _camPendingY = 0;
     [_displayLink invalidate];
     _displayLink = nil;
     [_ignoredTouches removeAllObjects];
