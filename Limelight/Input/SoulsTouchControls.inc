@@ -35,6 +35,7 @@ typedef NS_ENUM(NSInteger, SoulsTrigger) {
 @property (nonatomic) BOOL aimDrag;        // dragging while held also moves the camera
 @property (nonatomic) BOOL counterFlick;   // flicking up while held pulses RT (guard counter)
 @property (nonatomic) BOOL modeToggle;
+@property (nonatomic) BOOL dodgeTap;       // quick B press on touch down (rolls right away)
 @end
 
 @implementation SoulsAction
@@ -107,6 +108,8 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     __weak UITouch* _moveTouch;
     CGPoint _stickOrigin;
     BOOL _sprintHeld;
+    BOOL _sprintSuppressed;   // B let go briefly so a dodge registers while sprinting
+    NSInteger _dodgeGeneration;
     NSDate* _sprintStart;
     NSInteger _sprintGeneration;
 
@@ -162,7 +165,8 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     [self addKey:@"skill" melee:[SoulsAction title:@"Skill\nLT" flags:0 trigger:SoulsTriggerLeft]
            spell:[SoulsAction title:@"Next\nSpell" flags:UP_FLAG trigger:SoulsTriggerNone] primary:NO];
 
-    [self addKey:@"dodge" melee:[SoulsAction title:@"Dodge\nB" flags:B_FLAG trigger:SoulsTriggerNone] spell:nil primary:YES];
+    a = [SoulsAction title:@"Dodge\nB" flags:B_FLAG trigger:SoulsTriggerNone]; a.dodgeTap = YES;
+    [self addKey:@"dodge" melee:a spell:nil primary:YES];
     [self addKey:@"jump" melee:[SoulsAction title:@"Jump\nA" flags:A_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
     [self addKey:@"item" melee:[SoulsAction title:@"Item\nX" flags:X_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
     [self addKey:@"use" melee:[SoulsAction title:@"Use\nY" flags:Y_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
@@ -412,14 +416,14 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     unsigned char lt = 0, rt = _pulseRT;
     for (SoulsButton* b in _buttons) {
         SoulsAction* a = b.active;
-        if (b.touch == nil || a == nil || a.comboFlags != 0 || a.modeToggle) {
+        if (b.touch == nil || a == nil || a.comboFlags != 0 || a.modeToggle || a.dodgeTap) {
             continue;
         }
         flags |= a.flags;
         if (a.trigger == SoulsTriggerLeft) lt = 0xFF;
         if (a.trigger == SoulsTriggerRight) rt = 0xFF;
     }
-    if (_sprintHeld) {
+    if (_sprintHeld && !_sprintSuppressed) {
         flags |= B_FLAG;
     }
     [_cs updateButtonFlags:_controller flags:flags];
@@ -468,6 +472,32 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     NSTimeInterval total = SOULS_COMBO_GAP + SOULS_COMBO_HOLD;
     [self pulseFlags:a.flags rt:NO after:0 hold:total];
     [self pulseFlags:a.comboFlags rt:NO after:SOULS_COMBO_GAP hold:SOULS_COMBO_HOLD - 0.02];
+}
+
+// Roll as soon as the button is touched. If sprinting (B already held),
+// let go of B for a moment first so the game sees a fresh tap.
+- (void) dodge {
+    NSInteger generation = ++_dodgeGeneration;
+    NSTimeInterval gap = 0;
+    if (_sprintHeld) {
+        _sprintSuppressed = YES;
+        [self sendButtons];
+        gap = 0.035;
+    }
+    NSTimeInterval press = 0.08;
+    [self pulseFlags:B_FLAG rt:NO after:gap hold:press];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((gap + press + 0.035) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf->_dodgeGeneration != generation || !strongSelf->_sprintSuppressed) {
+            return;
+        }
+        strongSelf->_sprintSuppressed = NO;
+        // Sprint picks up again; restart its timer so a quick release doesn't roll twice
+        strongSelf->_sprintStart = [NSDate date];
+        [strongSelf sendButtons];
+    });
 }
 
 - (void) toggleMode {
@@ -673,6 +703,8 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
             [self haptic];
             if (a.comboFlags != 0) {
                 [self runCombo:a];
+            } else if (a.dodgeTap) {
+                [self dodge];
             }
             buttonsChanged = YES;
         } else if (b == nil && _moveTouch == nil && [self isMoveZone:p]) {
@@ -815,6 +847,8 @@ static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is he
     _moveTouch = nil;
     _camTouch = nil;
     _sprintHeld = NO;
+    _sprintSuppressed = NO;
+    _dodgeGeneration++;
     _sprintGeneration++;
     _pulseGeneration++;
     _pulseFlags = 0;
