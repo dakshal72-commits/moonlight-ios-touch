@@ -12,6 +12,8 @@
 #import "Controller.h"
 #include "Limelight.h"
 
+#include "SoulsTouchControls.inc"
+
 #define UPDATE_BUTTON(x, y) (buttonFlags = \
 (y) ? (buttonFlags | (x)) : (buttonFlags & ~(x)))
 
@@ -71,6 +73,7 @@
     Controller *_controller;
     NSMutableArray* _deadTouches;
     BOOL _swapABXY;
+    SoulsTouchControls* _souls;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -121,6 +124,7 @@ static float L3_Y;
     _controller = [controllerSupport getOscController];
     _deadTouches = [[NSMutableArray alloc] init];
     _swapABXY = streamConfig.swapABXYButtons;
+    _souls = [[SoulsTouchControls alloc] initWithView:view controllerSupport:controllerSupport controller:_controller];
 
     [self updateControlArea];
 
@@ -306,7 +310,19 @@ static float L3_Y;
 }
 
 - (void) updateControls {
+    if (_level != OnScreenControlsLevelSouls) {
+        [_souls hide];
+    }
     switch (_level) {
+        case OnScreenControlsLevelSouls:
+            [self hideButtons];
+            [self hideBumpers];
+            [self hideTriggers];
+            [self hideStartSelect];
+            [self hideSticks];
+            [self hideL3R3];
+            [_souls show];
+            break;
         case OnScreenControlsLevelOff:
             [self hideButtons];
             [self hideBumpers];
@@ -685,6 +701,9 @@ static float L3_Y;
 }
 
 - (BOOL) handleTouchMovedEvent:touches {
+    if (_level == OnScreenControlsLevelSouls) {
+        return [_souls touchesMoved:touches];
+    }
     BOOL updated = false;
     BOOL buttonTouch = false;
     float rsMaxX = RS_CENTER_X + STICK_OUTER_SIZE / 2;
@@ -790,6 +809,9 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchDownEvent:touches {
+    if (_level == OnScreenControlsLevelSouls) {
+        return [_souls touchesBegan:touches];
+    }
     BOOL updated = false;
     BOOL stickTouch = false;
     for (UITouch* touch in touches) {
@@ -910,6 +932,9 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchUpEvent:touches {
+    if (_level == OnScreenControlsLevelSouls) {
+        return [_souls touchesEnded:touches];
+    }
     BOOL updated = false;
     BOOL touched = false;
     for (UITouch* touch in touches) {

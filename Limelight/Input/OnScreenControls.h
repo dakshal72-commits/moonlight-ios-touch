@@ -18,6 +18,7 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
     OnScreenControlsLevelAuto,
     OnScreenControlsLevelSimple,
     OnScreenControlsLevelFull,
+    OnScreenControlsLevelSouls, // Touch layout for action games like Elden Ring
     
     // Internal levels selected by ControllerSupport
     OnScreenControlsLevelAutoGCGamepad,
