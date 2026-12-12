@@ -87,9 +87,9 @@ static const NSTimeInterval SOULS_SPRINT_MIN_HOLD = 0.45; // releasing B sooner 
 // Camera: every point dragged adds this many seconds of full right-stick deflection
 // (times the sensitivity), which is then played out over the next frames. So the
 // length of a swipe decides how far the camera turns, not just how fast it was.
-static const CGFloat SOULS_CAMERA_SECONDS_PER_POINT = 1.0 / 220.0;
-static const CGFloat SOULS_CAMERA_RESPONSE = 0.05;     // smaller = turns harder, sooner
-static const CGFloat SOULS_CAMERA_MAX_PENDING = 0.6;   // most turning that can queue up (seconds)
+static const CGFloat SOULS_CAMERA_SECONDS_PER_POINT = 1.0 / 300.0;
+static const CGFloat SOULS_CAMERA_RESPONSE = 0.025;     // smaller = turns harder, sooner
+static const CGFloat SOULS_CAMERA_MAX_PENDING = 0.10;  // most turning that can queue up (seconds); keeps lag tiny
 static const CGFloat SOULS_CAMERA_MIN_OUTPUT = 0.20;   // gets past the game's own stick dead zone
 static const CGFloat SOULS_SENS_DEFAULT = 1.0;
 static const CGFloat SOULS_SENS_MIN = 0.25;
