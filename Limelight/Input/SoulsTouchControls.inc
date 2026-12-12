@@ -9,12 +9,16 @@
 //              Push it past the ring to sprint (holds B).
 //  Right side: empty space is a camera trackpad (drag to look, quick tap to lock on).
 //              Action buttons sit in an arc around the right thumb.
-//  Top:        d-pad, menu, map, crouch and two-hand buttons.
+//  Top:        d-pad, pouch shortcuts, mode toggle, menu, map, crouch, two-hand.
 //
-//  Xbox mapping (Elden Ring defaults):
-//    RB attack, RT heavy, LB guard, LT skill, B dodge/sprint, A jump,
-//    X use item, Y interact, R3 lock on, L3 crouch, Start menu, View map,
-//    Y+RB two-hand right weapon, d-pad switch spells/items/weapons.
+//  Two modes, switched with the Mode button:
+//    Melee:  Attack RB, Heavy RT, Guard LB (hold, flick up = guard counter), Skill LT
+//    Spells: Cast R RB, Cast L LB, Next Spell (d-pad up) in place of Skill.
+//            Drag a finger that's holding a Cast button to aim the camera.
+//  Both:   Dodge/sprint B, Jump A, Item X, Use Y, Lock R3.
+//
+//  Combo buttons (tap):
+//    2H-R = Y then RB, 2H-L = Y then LB, Pouch = Y then d-pad direction.
 //
 
 typedef NS_ENUM(NSInteger, SoulsTrigger) {
@@ -23,17 +27,40 @@ typedef NS_ENUM(NSInteger, SoulsTrigger) {
     SoulsTriggerRight,
 };
 
-@interface SoulsButton : NSObject
-@property (nonatomic) CALayer* layer;
-@property (nonatomic) CATextLayer* label;
+@interface SoulsAction : NSObject
+@property (nonatomic, copy) NSString* title;
 @property (nonatomic) int flags;
 @property (nonatomic) SoulsTrigger trigger;
-@property (nonatomic) BOOL twoHandCombo;   // Y first, RB a moment later
-@property (nonatomic) BOOL comboRBActive;
+@property (nonatomic) int comboFlags;      // non-zero: tap macro, flags first, then comboFlags
+@property (nonatomic) BOOL aimDrag;        // dragging while held also moves the camera
+@property (nonatomic) BOOL counterFlick;   // flicking up while held pulses RT (guard counter)
+@property (nonatomic) BOOL modeToggle;
+@end
+
+@implementation SoulsAction
++ (instancetype) title:(NSString*)title flags:(int)flags trigger:(SoulsTrigger)trigger {
+    SoulsAction* a = [[SoulsAction alloc] init];
+    a.title = title;
+    a.flags = flags;
+    a.trigger = trigger;
+    return a;
+}
+@end
+
+@interface SoulsButton : NSObject
+@property (nonatomic, copy) NSString* key;
+@property (nonatomic) SoulsAction* melee;
+@property (nonatomic) SoulsAction* spell;   // nil: same as melee
+@property (nonatomic) CALayer* layer;
+@property (nonatomic) CATextLayer* label;
 @property (nonatomic) CGPoint center;
 @property (nonatomic) CGFloat radius;
 @property (nonatomic) BOOL primary;
 @property (nonatomic, weak) UITouch* touch;
+@property (nonatomic) SoulsAction* active;  // action captured at touch down
+@property (nonatomic) CGPoint touchStart;
+@property (nonatomic) BOOL aiming;
+@property (nonatomic) BOOL flickFired;
 @end
 
 @implementation SoulsButton
@@ -60,12 +87,17 @@ static const CGFloat SOULS_CAMERA_MIN_OUTPUT = 0.16;   // gets past the game's o
 static const CGFloat SOULS_CAMERA_SMOOTHING = 0.45;    // 0 = raw, closer to 1 = smoother
 static const NSTimeInterval SOULS_TAP_TIME = 0.22;
 static const CGFloat SOULS_TAP_SLOP = 12;
+static const CGFloat SOULS_AIM_SLOP = 10;              // drag this far on a Cast button before aiming
+static const CGFloat SOULS_FLICK_DISTANCE = 34;        // upward flick on Guard for a guard counter
+static const NSTimeInterval SOULS_COMBO_GAP = 0.06;    // between the two presses of a combo
+static const NSTimeInterval SOULS_COMBO_HOLD = 0.16;   // how long a combo is held
 
 @implementation SoulsTouchControls {
     __weak UIView* _view;
     ControllerSupport* _cs;
     Controller* _controller;
     BOOL _visible;
+    BOOL _spellMode;
 
     NSMutableArray<SoulsButton*>* _buttons;
 
@@ -80,20 +112,25 @@ static const CGFloat SOULS_TAP_SLOP = 12;
 
     // Camera
     __weak UITouch* _camTouch;
-    CGPoint _camLast;
+    BOOL _camFromButton;
     CGPoint _camStart;
     NSTimeInterval _camStartTime;
     CGFloat _camAccX, _camAccY;     // movement since the last frame
     CGFloat _camOutX, _camOutY;     // smoothed stick output, -1..1
     BOOL _camMovedTooFar;
     CADisplayLink* _displayLink;
-    BOOL _lockTapHeld;
+
+    // Timed presses (lock-on tap, combos, guard counter)
+    int _pulseFlags;
+    unsigned char _pulseRT;
+    NSInteger _pulseGeneration;
 
     // Touches that hit nothing useful; swallowed so they don't move the mouse
     NSMutableSet* _ignoredTouches;
 
 #if !TARGET_OS_TV
     UIImpactFeedbackGenerator* _haptics;
+    UIImpactFeedbackGenerator* _strongHaptics;
 #endif
 }
 
@@ -106,31 +143,58 @@ static const CGFloat SOULS_TAP_SLOP = 12;
     _ignoredTouches = [[NSMutableSet alloc] init];
 #if !TARGET_OS_TV
     _haptics = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    _strongHaptics = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
 #endif
 
+    SoulsAction* a;
+    SoulsAction* s;
+
     // Right thumb cluster
-    [self addButton:@"Attack\nRB" flags:RB_FLAG trigger:SoulsTriggerNone primary:YES];
-    [self addButton:@"Heavy\nRT" flags:0 trigger:SoulsTriggerRight primary:NO];
-    [self addButton:@"Dodge\nB" flags:B_FLAG trigger:SoulsTriggerNone primary:YES];
-    [self addButton:@"Jump\nA" flags:A_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Item\nX" flags:X_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Use\nY" flags:Y_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Lock\nR3" flags:RS_CLK_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Guard\nLB" flags:LB_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Skill\nLT" flags:0 trigger:SoulsTriggerLeft primary:NO];
+    s = [SoulsAction title:@"Cast R\nRB" flags:RB_FLAG trigger:SoulsTriggerNone]; s.aimDrag = YES;
+    [self addKey:@"attack" melee:[SoulsAction title:@"Attack\nRB" flags:RB_FLAG trigger:SoulsTriggerNone] spell:s primary:YES];
+
+    [self addKey:@"heavy" melee:[SoulsAction title:@"Heavy\nRT" flags:0 trigger:SoulsTriggerRight] spell:nil primary:NO];
+
+    a = [SoulsAction title:@"Guard\nLB ↑ctr" flags:LB_FLAG trigger:SoulsTriggerNone]; a.counterFlick = YES;
+    s = [SoulsAction title:@"Cast L\nLB" flags:LB_FLAG trigger:SoulsTriggerNone]; s.aimDrag = YES;
+    [self addKey:@"guard" melee:a spell:s primary:NO];
+
+    [self addKey:@"skill" melee:[SoulsAction title:@"Skill\nLT" flags:0 trigger:SoulsTriggerLeft]
+           spell:[SoulsAction title:@"Next\nSpell" flags:UP_FLAG trigger:SoulsTriggerNone] primary:NO];
+
+    [self addKey:@"dodge" melee:[SoulsAction title:@"Dodge\nB" flags:B_FLAG trigger:SoulsTriggerNone] spell:nil primary:YES];
+    [self addKey:@"jump" melee:[SoulsAction title:@"Jump\nA" flags:A_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"item" melee:[SoulsAction title:@"Item\nX" flags:X_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"use" melee:[SoulsAction title:@"Use\nY" flags:Y_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"lock" melee:[SoulsAction title:@"Lock\nR3" flags:RS_CLK_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
 
     // Top row
-    [self addButton:@"Menu" flags:PLAY_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Map" flags:BACK_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"Crouch" flags:LS_CLK_FLAG trigger:SoulsTriggerNone primary:NO];
-    SoulsButton* twoHand = [self addButton:@"2-Hand" flags:Y_FLAG trigger:SoulsTriggerNone primary:NO];
-    twoHand.twoHandCombo = YES;
+    a = [SoulsAction title:@"Melee" flags:0 trigger:SoulsTriggerNone]; a.modeToggle = YES;
+    s = [SoulsAction title:@"Spells" flags:0 trigger:SoulsTriggerNone]; s.modeToggle = YES;
+    [self addKey:@"mode" melee:a spell:s primary:YES];
+    [self addKey:@"map" melee:[SoulsAction title:@"Map" flags:BACK_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"menu" melee:[SoulsAction title:@"Menu" flags:PLAY_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"crouch" melee:[SoulsAction title:@"Crouch" flags:LS_CLK_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    a = [SoulsAction title:@"2H-R" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = RB_FLAG;
+    [self addKey:@"2hr" melee:a spell:nil primary:NO];
+    a = [SoulsAction title:@"2H-L" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = LB_FLAG;
+    [self addKey:@"2hl" melee:a spell:nil primary:NO];
 
     // D-pad (top left)
-    [self addButton:@"▲" flags:UP_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"▼" flags:DOWN_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"◀" flags:LEFT_FLAG trigger:SoulsTriggerNone primary:NO];
-    [self addButton:@"▶" flags:RIGHT_FLAG trigger:SoulsTriggerNone primary:NO];
+    [self addKey:@"up" melee:[SoulsAction title:@"▲" flags:UP_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"down" melee:[SoulsAction title:@"▼" flags:DOWN_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"left" melee:[SoulsAction title:@"◀" flags:LEFT_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+    [self addKey:@"right" melee:[SoulsAction title:@"▶" flags:RIGHT_FLAG trigger:SoulsTriggerNone] spell:nil primary:NO];
+
+    // Pouch (Y + d-pad), next to the d-pad
+    a = [SoulsAction title:@"P▲" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = UP_FLAG;
+    [self addKey:@"pup" melee:a spell:nil primary:NO];
+    a = [SoulsAction title:@"P▼" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = DOWN_FLAG;
+    [self addKey:@"pdown" melee:a spell:nil primary:NO];
+    a = [SoulsAction title:@"P◀" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = LEFT_FLAG;
+    [self addKey:@"pleft" melee:a spell:nil primary:NO];
+    a = [SoulsAction title:@"P▶" flags:Y_FLAG trigger:SoulsTriggerNone]; a.comboFlags = RIGHT_FLAG;
+    [self addKey:@"pright" melee:a spell:nil primary:NO];
 
     _stickBase = [CALayer layer];
     _stickBase.borderWidth = 2;
@@ -146,18 +210,17 @@ static const CGFloat SOULS_TAP_SLOP = 12;
     [_displayLink invalidate];
 }
 
-- (SoulsButton*) addButton:(NSString*)title flags:(int)flags trigger:(SoulsTrigger)trigger primary:(BOOL)primary {
+- (void) addKey:(NSString*)key melee:(SoulsAction*)melee spell:(SoulsAction*)spell primary:(BOOL)primary {
     SoulsButton* b = [[SoulsButton alloc] init];
-    b.flags = flags;
-    b.trigger = trigger;
+    b.key = key;
+    b.melee = melee;
+    b.spell = spell;
     b.primary = primary;
 
     b.layer = [CALayer layer];
     b.layer.borderWidth = primary ? 2 : 1.5;
-    b.layer.borderColor = [UIColor colorWithWhite:1 alpha:primary ? 0.6 : 0.45].CGColor;
 
     b.label = [CATextLayer layer];
-    b.label.string = title;
     b.label.alignmentMode = kCAAlignmentCenter;
     b.label.foregroundColor = [UIColor colorWithWhite:1 alpha:0.85].CGColor;
     b.label.contentsScale = [UIScreen mainScreen].scale;
@@ -166,36 +229,57 @@ static const CGFloat SOULS_TAP_SLOP = 12;
     b.label.wrapped = YES;
     [b.layer addSublayer:b.label];
 
-    [self setPressed:NO button:b];
     [_buttons addObject:b];
-    return b;
+    [self restyle:b];
 }
 
-- (SoulsButton*) buttonWithTitlePrefix:(NSString*)prefix {
+- (SoulsAction*) currentAction:(SoulsButton*)b {
+    return (_spellMode && b.spell != nil) ? b.spell : b.melee;
+}
+
+- (SoulsButton*) button:(NSString*)key {
     for (SoulsButton* b in _buttons) {
-        if ([(NSString*)b.label.string hasPrefix:prefix]) {
+        if ([b.key isEqualToString:key]) {
             return b;
         }
     }
     return nil;
 }
 
-- (void) setPressed:(BOOL)pressed button:(SoulsButton*)b {
+// Spell-mode buttons get a blue tint so the mode is obvious at a glance
+- (void) restyle:(SoulsButton*)b {
+    BOOL pressed = b.touch != nil;
+    BOOL spellTinted = _spellMode && b.spell != nil;
     CGFloat base = b.primary ? 0.14 : 0.09;
-    b.layer.backgroundColor = [UIColor colorWithWhite:1 alpha:pressed ? 0.42 : base].CGColor;
+    CGFloat alpha = pressed ? 0.42 : base;
+    UIColor* fill = spellTinted ? [UIColor colorWithRed:0.45 green:0.6 blue:1 alpha:alpha + 0.06]
+                                : [UIColor colorWithWhite:1 alpha:alpha];
+    UIColor* border = spellTinted ? [UIColor colorWithRed:0.6 green:0.75 blue:1 alpha:0.75]
+                                  : [UIColor colorWithWhite:1 alpha:b.primary ? 0.6 : 0.45];
+    b.layer.backgroundColor = fill.CGColor;
+    b.layer.borderColor = border.CGColor;
+    b.label.string = [self currentAction:b].title;
+    [self layoutLabel:b];
+}
+
+- (void) layoutLabel:(SoulsButton*)b {
+    NSString* title = b.label.string;
+    CGFloat lines = (CGFloat)[title componentsSeparatedByString:@"\n"].count;
+    CGFloat lineHeight = b.label.fontSize * 1.25;
+    CGFloat textHeight = lineHeight * lines;
+    CGFloat r = b.radius;
+    b.label.frame = CGRectMake(0, r - textHeight / 2, r * 2, textHeight);
 }
 
 #pragma mark Layout
 
-- (void) place:(NSString*)prefix at:(CGPoint)p radius:(CGFloat)r {
-    SoulsButton* b = [self buttonWithTitlePrefix:prefix];
+- (void) place:(NSString*)key at:(CGPoint)p radius:(CGFloat)r {
+    SoulsButton* b = [self button:key];
     b.center = p;
     b.radius = r;
     b.layer.frame = CGRectMake(p.x - r, p.y - r, r * 2, r * 2);
     b.layer.cornerRadius = r;
-    CGFloat lines = [(NSString*)b.label.string containsString:@"\n"] ? 2 : 1;
-    CGFloat textHeight = 14 * lines;
-    b.label.frame = CGRectMake(0, r - textHeight / 2, r * 2, textHeight);
+    [self layoutLabel:b];
 }
 
 - (void) layout {
@@ -215,40 +299,48 @@ static const CGFloat SOULS_TAP_SLOP = 12;
     CGFloat s = MIN(1.0, (bottom - top) / 360.0);
     s = MAX(s, 0.78);
 
+    for (SoulsButton* b in _buttons) {
+        b.label.fontSize = 11 * s;
+    }
+
     // Right thumb cluster, anchored on the Attack button in the bottom right
     CGPoint c = CGPointMake(right - 58 * s, bottom - 56 * s);
-    [self place:@"Attack" at:c radius:46 * s];
-    [self place:@"Heavy" at:CGPointMake(c.x, c.y - 108 * s) radius:34 * s];
-    [self place:@"Dodge" at:CGPointMake(c.x - 110 * s, c.y + 6 * s) radius:40 * s];
-    [self place:@"Jump" at:CGPointMake(c.x - 94 * s, c.y - 88 * s) radius:29 * s];
-    [self place:@"Item" at:CGPointMake(c.x - 208 * s, c.y + 22 * s) radius:27 * s];
-    [self place:@"Lock" at:CGPointMake(c.x - 172 * s, c.y - 58 * s) radius:26 * s];
-    [self place:@"Use" at:CGPointMake(c.x - 158 * s, c.y - 142 * s) radius:27 * s];
-    [self place:@"Skill" at:CGPointMake(c.x - 76 * s, c.y - 186 * s) radius:28 * s];
-    [self place:@"Guard" at:CGPointMake(c.x, c.y - 206 * s) radius:30 * s];
+    [self place:@"attack" at:c radius:46 * s];
+    [self place:@"heavy" at:CGPointMake(c.x, c.y - 108 * s) radius:34 * s];
+    [self place:@"dodge" at:CGPointMake(c.x - 110 * s, c.y + 6 * s) radius:40 * s];
+    [self place:@"jump" at:CGPointMake(c.x - 94 * s, c.y - 88 * s) radius:29 * s];
+    [self place:@"item" at:CGPointMake(c.x - 208 * s, c.y + 22 * s) radius:27 * s];
+    [self place:@"lock" at:CGPointMake(c.x - 172 * s, c.y - 58 * s) radius:26 * s];
+    [self place:@"use" at:CGPointMake(c.x - 158 * s, c.y - 142 * s) radius:27 * s];
+    [self place:@"skill" at:CGPointMake(c.x - 76 * s, c.y - 186 * s) radius:28 * s];
+    [self place:@"guard" at:CGPointMake(c.x, c.y - 206 * s) radius:30 * s];
 
     // Top row, centered
     CGFloat midX = CGRectGetMidX(bounds);
     CGFloat rowY = top + 22 * s;
     CGFloat small = 21 * s;
-    [self place:@"Map" at:CGPointMake(midX - 75 * s, rowY) radius:small];
-    [self place:@"Menu" at:CGPointMake(midX - 25 * s, rowY) radius:small];
-    [self place:@"Crouch" at:CGPointMake(midX + 25 * s, rowY) radius:small];
-    [self place:@"2-Hand" at:CGPointMake(midX + 75 * s, rowY) radius:small];
+    CGFloat gap = 48 * s;
+    NSArray* row = @[@"mode", @"map", @"menu", @"crouch", @"2hr", @"2hl"];
+    for (NSUInteger i = 0; i < row.count; i++) {
+        CGFloat x = midX + ((CGFloat)i - (row.count - 1) / 2.0) * gap;
+        [self place:row[i] at:CGPointMake(x, rowY) radius:small];
+    }
 
     // D-pad, top left
     CGPoint d = CGPointMake(left + 62 * s, top + 64 * s);
     CGFloat dr = 19 * s, dd = 36 * s;
-    [self place:@"▲" at:CGPointMake(d.x, d.y - dd) radius:dr];
-    [self place:@"▼" at:CGPointMake(d.x, d.y + dd) radius:dr];
-    [self place:@"◀" at:CGPointMake(d.x - dd, d.y) radius:dr];
-    [self place:@"▶" at:CGPointMake(d.x + dd, d.y) radius:dr];
+    [self place:@"up" at:CGPointMake(d.x, d.y - dd) radius:dr];
+    [self place:@"down" at:CGPointMake(d.x, d.y + dd) radius:dr];
+    [self place:@"left" at:CGPointMake(d.x - dd, d.y) radius:dr];
+    [self place:@"right" at:CGPointMake(d.x + dd, d.y) radius:dr];
 
-    for (SoulsButton* b in _buttons) {
-        if (b.label.fontSize != 11 * s) {
-            b.label.fontSize = 11 * s;
-        }
-    }
+    // Pouch, a smaller diamond to the right of the d-pad
+    CGPoint pc = CGPointMake(d.x + 118 * s, d.y);
+    CGFloat pr = 16 * s, pd = 30 * s;
+    [self place:@"pup" at:CGPointMake(pc.x, pc.y - pd) radius:pr];
+    [self place:@"pdown" at:CGPointMake(pc.x, pc.y + pd) radius:pr];
+    [self place:@"pleft" at:CGPointMake(pc.x - pd, pc.y) radius:pr];
+    [self place:@"pright" at:CGPointMake(pc.x + pd, pc.y) radius:pr];
 
     if (_moveTouch != nil) {
         [self drawStickAtOrigin:_stickOrigin knob:[_moveTouch locationInView:view]];
@@ -303,8 +395,9 @@ static const CGFloat SOULS_TAP_SLOP = 12;
     for (SoulsButton* b in _buttons) {
         CGFloat dx = p.x - b.center.x, dy = p.y - b.center.y;
         CGFloat dist = sqrt(dx * dx + dy * dy);
-        // A little extra slop so near-misses still count
-        if (dist <= b.radius + 8 && dist < bestDist) {
+        // A little extra slop so near-misses still count, less for the small buttons
+        CGFloat slop = b.radius >= 25 ? 8 : 4;
+        if (dist <= b.radius + slop && dist < bestDist) {
             best = b;
             bestDist = dist;
         }
@@ -315,24 +408,19 @@ static const CGFloat SOULS_TAP_SLOP = 12;
 #pragma mark Output
 
 - (void) sendButtons {
-    int flags = 0;
-    unsigned char lt = 0, rt = 0;
+    int flags = _pulseFlags;
+    unsigned char lt = 0, rt = _pulseRT;
     for (SoulsButton* b in _buttons) {
-        if (b.touch == nil) {
+        SoulsAction* a = b.active;
+        if (b.touch == nil || a == nil || a.comboFlags != 0 || a.modeToggle) {
             continue;
         }
-        flags |= b.flags;
-        if (b.twoHandCombo && b.comboRBActive) {
-            flags |= RB_FLAG;
-        }
-        if (b.trigger == SoulsTriggerLeft) lt = 0xFF;
-        if (b.trigger == SoulsTriggerRight) rt = 0xFF;
+        flags |= a.flags;
+        if (a.trigger == SoulsTriggerLeft) lt = 0xFF;
+        if (a.trigger == SoulsTriggerRight) rt = 0xFF;
     }
     if (_sprintHeld) {
         flags |= B_FLAG;
-    }
-    if (_lockTapHeld) {
-        flags |= RS_CLK_FLAG;
     }
     [_cs updateButtonFlags:_controller flags:flags];
     [_cs updateTriggers:_controller left:lt right:rt];
@@ -343,6 +431,63 @@ static const CGFloat SOULS_TAP_SLOP = 12;
 #if !TARGET_OS_TV
     [_haptics impactOccurred];
 #endif
+}
+
+- (void) strongHaptic {
+#if !TARGET_OS_TV
+    [_strongHaptics impactOccurred];
+#endif
+}
+
+// Press flags (and optionally RT) for a moment, after an optional delay
+- (void) pulseFlags:(int)flags rt:(BOOL)rt after:(NSTimeInterval)delay hold:(NSTimeInterval)hold {
+    __weak typeof(self) weakSelf = self;
+    NSInteger generation = _pulseGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf->_pulseGeneration != generation) {
+            return;
+        }
+        strongSelf->_pulseFlags |= flags;
+        if (rt) strongSelf->_pulseRT = 0xFF;
+        [strongSelf sendButtons];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(hold * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) innerSelf = weakSelf;
+            if (innerSelf == nil || innerSelf->_pulseGeneration != generation) {
+                return;
+            }
+            innerSelf->_pulseFlags &= ~flags;
+            if (rt) innerSelf->_pulseRT = 0;
+            [innerSelf sendButtons];
+        });
+    });
+}
+
+// Combo: hold the first button, add the second a moment later, then let go of both
+- (void) runCombo:(SoulsAction*)a {
+    NSTimeInterval total = SOULS_COMBO_GAP + SOULS_COMBO_HOLD;
+    [self pulseFlags:a.flags rt:NO after:0 hold:total];
+    [self pulseFlags:a.comboFlags rt:NO after:SOULS_COMBO_GAP hold:SOULS_COMBO_HOLD - 0.02];
+}
+
+- (void) toggleMode {
+    // Let go of everything the old mode was holding before relabeling
+    for (SoulsButton* b in _buttons) {
+        if (b.touch != nil && !b.active.modeToggle) {
+            b.touch = nil;
+            b.active = nil;
+            b.aiming = NO;
+        }
+    }
+    _spellMode = !_spellMode;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (SoulsButton* b in _buttons) {
+        [self restyle:b];
+    }
+    [CATransaction commit];
+    [self strongHaptic];
+    [self sendButtons];
 }
 
 #pragma mark Movement stick
@@ -487,18 +632,15 @@ static const CGFloat SOULS_TAP_SLOP = 12;
     }
 }
 
-- (void) lockOnTap {
-    _lockTapHeld = YES;
-    [self sendButtons];
-    [self haptic];
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf != nil) {
-            strongSelf->_lockTapHeld = NO;
-            [strongSelf sendButtons];
-        }
-    });
+- (void) beginCamera:(UITouch*)touch at:(CGPoint)p fromButton:(BOOL)fromButton {
+    _camTouch = touch;
+    _camFromButton = fromButton;
+    _camStart = p;
+    _camStartTime = touch.timestamp;
+    _camMovedTooFar = NO;
+    _camAccX = 0;
+    _camAccY = 0;
+    [self startDisplayLink];
 }
 
 #pragma mark Touches
@@ -515,23 +657,22 @@ static const CGFloat SOULS_TAP_SLOP = 12;
 
         SoulsButton* b = [self buttonAt:p];
         if (b != nil && b.touch == nil) {
+            SoulsAction* a = [self currentAction:b];
+            if (a.modeToggle) {
+                [self toggleMode];
+                b.touch = touch;
+                b.active = a;
+                continue;
+            }
             b.touch = touch;
-            [self setPressed:YES button:b];
+            b.active = a;
+            b.touchStart = p;
+            b.aiming = NO;
+            b.flickFired = NO;
+            [self restyle:b];
             [self haptic];
-            if (b.twoHandCombo) {
-                // Hold Y, then press RB a moment later
-                b.comboRBActive = NO;
-                __weak typeof(self) weakSelf = self;
-                __weak SoulsButton* weakButton = b;
-                __weak UITouch* weakTouch = touch;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    __strong typeof(weakSelf) strongSelf = weakSelf;
-                    SoulsButton* button = weakButton;
-                    if (strongSelf != nil && button != nil && button.touch != nil && button.touch == weakTouch) {
-                        button.comboRBActive = YES;
-                        [strongSelf sendButtons];
-                    }
-                });
+            if (a.comboFlags != 0) {
+                [self runCombo:a];
             }
             buttonsChanged = YES;
         } else if (b == nil && _moveTouch == nil && [self isMoveZone:p]) {
@@ -540,14 +681,7 @@ static const CGFloat SOULS_TAP_SLOP = 12;
             [self updateMoveStick:p];
             [_cs updateFinished:_controller];
         } else if (b == nil && _camTouch == nil && [self isCameraZone:p]) {
-            _camTouch = touch;
-            _camLast = p;
-            _camStart = p;
-            _camStartTime = touch.timestamp;
-            _camMovedTooFar = NO;
-            _camAccX = 0;
-            _camAccY = 0;
-            [self startDisplayLink];
+            [self beginCamera:touch at:p fromButton:NO];
         } else {
             [_ignoredTouches addObject:touch];
         }
@@ -569,16 +703,45 @@ static const CGFloat SOULS_TAP_SLOP = 12;
 
     for (UITouch* touch in touches) {
         CGPoint p = [touch locationInView:view];
+        CGPoint prev = [touch previousLocationInView:view];
+
         if (touch == _moveTouch) {
             [self updateMoveStick:p];
-        } else if (touch == _camTouch) {
-            _camAccX += p.x - _camLast.x;
-            _camAccY += p.y - _camLast.y;
-            _camLast = p;
+            continue;
+        }
+
+        if (touch == _camTouch) {
+            _camAccX += p.x - prev.x;
+            _camAccY += p.y - prev.y;
             CGFloat dx = p.x - _camStart.x, dy = p.y - _camStart.y;
             if (sqrt(dx * dx + dy * dy) > SOULS_TAP_SLOP) {
                 _camMovedTooFar = YES;
             }
+            continue;
+        }
+
+        for (SoulsButton* b in _buttons) {
+            if (b.touch != touch) {
+                continue;
+            }
+            SoulsAction* a = b.active;
+            CGFloat dx = p.x - b.touchStart.x, dy = p.y - b.touchStart.y;
+
+            // Cast buttons: once the finger slides, it also aims the camera
+            if (a.aimDrag && !b.aiming && _camTouch == nil && sqrt(dx * dx + dy * dy) > SOULS_AIM_SLOP) {
+                b.aiming = YES;
+                [self beginCamera:touch at:p fromButton:YES];
+            }
+
+            // Guard: flick up while holding for a guard counter (RT)
+            if (a.counterFlick && !b.flickFired && -dy > SOULS_FLICK_DISTANCE && fabs(dx) < -dy) {
+                b.flickFired = YES;
+                [self pulseFlags:0 rt:YES after:0 hold:0.12];
+                [self strongHaptic];
+            } else if (a.counterFlick && b.flickFired && -dy < SOULS_FLICK_DISTANCE / 2) {
+                b.flickFired = NO; // back down, ready for another counter
+            }
+            break;
         }
     }
 
@@ -604,21 +767,34 @@ static const CGFloat SOULS_TAP_SLOP = 12;
             [_stickBase removeFromSuperlayer];
             [_stickKnob removeFromSuperlayer];
             buttonsChanged = YES;
-        } else if (touch == _camTouch) {
+            continue;
+        }
+
+        if (touch == _camTouch) {
             _camTouch = nil;
-            if (!_camMovedTooFar && touch.timestamp - _camStartTime <= SOULS_TAP_TIME) {
-                [self lockOnTap];
+            if (!_camFromButton && !_camMovedTooFar && touch.timestamp - _camStartTime <= SOULS_TAP_TIME) {
+                // Quick tap on the camera area: lock on
+                [self pulseFlags:RS_CLK_FLAG rt:NO after:0 hold:0.08];
+                [self haptic];
             }
-        } else if ([_ignoredTouches containsObject:touch]) {
+            if (!_camFromButton) {
+                continue;
+            }
+            // fall through: this touch is also holding a Cast button
+        }
+
+        if ([_ignoredTouches containsObject:touch]) {
             [_ignoredTouches removeObject:touch];
-        } else {
-            for (SoulsButton* b in _buttons) {
-                if (b.touch == touch) {
-                    b.touch = nil;
-                    b.comboRBActive = NO;
-                    [self setPressed:NO button:b];
-                    buttonsChanged = YES;
-                }
+            continue;
+        }
+
+        for (SoulsButton* b in _buttons) {
+            if (b.touch == touch) {
+                b.touch = nil;
+                b.active = nil;
+                b.aiming = NO;
+                [self restyle:b];
+                buttonsChanged = YES;
             }
         }
     }
@@ -632,14 +808,17 @@ static const CGFloat SOULS_TAP_SLOP = 12;
 - (void) releaseEverything {
     for (SoulsButton* b in _buttons) {
         b.touch = nil;
-        b.comboRBActive = NO;
-        [self setPressed:NO button:b];
+        b.active = nil;
+        b.aiming = NO;
+        [self restyle:b];
     }
     _moveTouch = nil;
     _camTouch = nil;
     _sprintHeld = NO;
     _sprintGeneration++;
-    _lockTapHeld = NO;
+    _pulseGeneration++;
+    _pulseFlags = 0;
+    _pulseRT = 0;
     _camOutX = _camOutY = 0;
     [_displayLink invalidate];
     _displayLink = nil;
