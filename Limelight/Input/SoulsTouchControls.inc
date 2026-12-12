@@ -82,9 +82,9 @@ static const CGFloat SOULS_SPRINT_DISTANCE = 82;       // past this, sprint (hol
 static const CGFloat SOULS_STICK_TRAIL = 96;           // stick base follows the thumb past this
 static const CGFloat SOULS_STICK_DEADZONE = 0.12;
 static const NSTimeInterval SOULS_SPRINT_MIN_HOLD = 0.45; // releasing B sooner than this would roll
-static const CGFloat SOULS_CAMERA_FULL_SPEED = 650;    // drag speed (pt/s) for full camera deflection
-static const CGFloat SOULS_CAMERA_MIN_OUTPUT = 0.16;   // gets past the game's own stick dead zone
-static const CGFloat SOULS_CAMERA_SMOOTHING = 0.45;    // 0 = raw, closer to 1 = smoother
+static const CGFloat SOULS_CAMERA_FULL_SPEED = 400;    // drag speed (pt/s) for full camera deflection
+static const CGFloat SOULS_CAMERA_MIN_OUTPUT = 0.20;   // gets past the game's own stick dead zone
+static const CGFloat SOULS_CAMERA_SMOOTHING = 0.35;    // 0 = raw, closer to 1 = smoother
 static const NSTimeInterval SOULS_TAP_TIME = 0.22;
 static const CGFloat SOULS_TAP_SLOP = 12;
 static const CGFloat SOULS_AIM_SLOP = 10;              // drag this far on a Cast button before aiming
